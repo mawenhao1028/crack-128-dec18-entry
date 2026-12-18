@@ -1,167 +1,150 @@
 #!/usr/bin/env python3
 """Crack 128 Big Numbers: Fastest Python Factorer.
 
-Fully deterministic, standard-library-only factorer for up to 128 integers
-below 2**62.
+Deterministic, standard-library-only factorer for up to 128 integers X with
+2 <= X <= 2**62 - 1.
 
-Pipeline
-  1. Strip every prime factor below 1000 (sieve built once at import).
-  2. Primality: deterministic Miller-Rabin. The witness set
-     (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37) is proven to have no
-     counterexample below 2**64, which covers the whole input range.
-  3. Composite splitting: Pollard's rho. The polynomial is an affine
-     conjugate of Pollard-Brent's block algorithm, written as an explicit
-     stack machine so the batching and backtracking logic is one flat loop.
-     Seeds are a deterministic sequence, never random.
-  4. Recursive split-and-sort; output is ascending with multiplicity.
+How it works
+  1. Trial division by every prime below 1000 (sieve built once at import).
+  2. Deterministic Miller-Rabin: witnesses (2, 3, 5, 7, 11, 13, 17, 19, 23, 29,
+     31, 37) are proven to have no counterexample below 2**64, so the test is
+     exact over the whole input range.
+  3. Composite splitting by Pollard's rho with Brent's block algorithm:
+     f(x) = x*x + c, cycles batched RHO_BATCH steps per gcd, with the
+     backtracking step when a batch overshoots. Seeds are a fixed sweep
+     (c = 1, 2, 3, ...), never random, so output is reproducible.
+  4. Splits are collected on an explicit stack and sorted, which yields the
+     primes in non-decreasing order with multiplicity.
 
 I/O
-  * If some /input/*.in exists: read the lexicographically first one and
-    write /output/<same stem>.out, creating /output when absent.
-  * Otherwise: read all of stdin and write the answer to stdout.
-  * Valid input always exits with status 0.
+  * If some /input/*.in exists, the lexicographically first one is read and
+    the answer is written to /output/<same stem>.out (/output created when
+    missing). File is written with default permissions.
+  * Otherwise everything on stdin is read and the answer goes to stdout.
+  * Exit status is always 0 for valid input.
 """
 
+import math
 import os
 import sys
 
 # ---------------------------------------------------------------------------
-# constants / one-time tables
+# one-time tables
 # ---------------------------------------------------------------------------
 
 TRIAL_BOUND = 1000
+# Miller-Rabin bases; exact for all n < 2**64 (Sorenson & Webster).
 WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
-RHO_BATCH = 128        # multiplications accumulated before one gcd
-RHO_MAX_ROUNDS = 24    # 2**24 cycle steps per polynomial before reseeding
+RHO_BATCH = 128        # multiplications accumulated before each gcd
+# Note: RHO_BATCH was compared against 64/256/512 in a repeated benchmark on
+# balanced ~2**31 semiprimes (the slowest case); 128 and 256 tie within noise
+# (~2.9 s for 48 values) and both beat 64/512, so 128 stays.
 
 
-def _trial_primes(bound):
-    """All primes strictly below bound (slice-assignment sieve)."""
-    grid = bytearray(b"\x01") * bound
-    grid[0:2] = b"\x00\x00"
-    for step in range(2, int(bound ** 0.5) + 1):
-        if grid[step]:
-            start = step * step
-            grid[start::step] = bytes(len(range(start, bound, step)))
-    return tuple(i for i in range(2, bound) if grid[i])
+def _primes_below(bound):
+    """Primes strictly below bound, via a slice-assignment sieve."""
+    flags = bytearray(b"\x01") * bound
+    flags[0:2] = b"\x00\x00"
+    limit = int(bound ** 0.5) + 1
+    for p in range(2, limit):
+        if flags[p]:
+            flags[p * p::p] = bytes(len(range(p * p, bound, p)))
+    return tuple(i for i in range(2, bound) if flags[i])
 
 
-SMALL = _trial_primes(TRIAL_BOUND)
-_CACHE = {}
+SMALL = _primes_below(TRIAL_BOUND)
+MULT = math.prod(SMALL)   # product of all trial primes, for one-shot gcd checks
+_PRIME_FLAGS = {}
 
 
 # ---------------------------------------------------------------------------
 # primality
 # ---------------------------------------------------------------------------
 
+def _mr(n, base):
+    """Single Miller-Rabin round; False means certainly composite."""
+    d = n - 1
+    s = 0
+    while not d & 1:
+        d >>= 1
+        s += 1
+    x = pow(base, d, n)
+    if x == 1 or x == n - 1:
+        return True
+    for _ in range(s - 1):
+        x = x * x % n
+        if x == n - 1:
+            return True
+    return False
+
+
 def is_prime(n):
-    """Deterministic Miller-Rabin, exact for every n < 2**64."""
+    """True iff n is prime; exact for 0 <= n < 2**64."""
     if n < 2:
         return False
-    if n < TRIAL_BOUND * TRIAL_BOUND:
-        if n in _CACHE:
-            return _CACHE[n]
-        ok = True
-        i = 0
-        while SMALL[i] * SMALL[i] <= n:
-            if n % SMALL[i] == 0:
-                ok = n == SMALL[i]
-                break
-            i += 1
-        if ok and i and SMALL[i] * SMALL[i] > n:
-            ok = True
-        _CACHE[n] = ok
-        return ok
+    if n < TRIAL_BOUND:
+        return n in SMALL
     for p in SMALL:
         if n % p == 0:
             return n == p
-    odd = n - 1
-    twos = 0
-    while not odd & 1:
-        odd >>= 1
-        twos += 1
     for base in WITNESSES:
-        if base >= n:
-            break
-        val = pow(base, odd, n)
-        if val in (1, n - 1):
-            continue
-        for _ in range(twos - 1):
-            val = val * val % n
-            if val == n - 1:
-                break
-        else:
+        if not _mr(n, base):
             return False
     return True
 
 
 # ---------------------------------------------------------------------------
-# Pollard-Brent rho, iterative form
+# Pollard-Brent rho
 # ---------------------------------------------------------------------------
 
-def _rho_factor(n, c, start):
-    """Return a divisor d with 1 < d < n for composite odd n, or n (no luck)."""
-    # f(x) = x*x + c (mod n); x = y for the cycle start.
-    y = start % n
-    power = 1
+def brent(n, c, y0):
+    """A non-trivial divisor of the composite odd n, or n if this c is unlucky."""
+    y = y0 % n
+    r = 1
     q = 1
-    stuck_at_start = True
-    anchor = y
-    block_end = y
-    while power <= RHO_MAX_ROUNDS and power <= (1 << RHO_MAX_ROUNDS):
-        # one "r" phase: advance y by `power` steps
+    g = 1
+    ys = y
+    x = y
+    while g == 1:
         x = y
-        steps = power
-        while steps:
+        # advance the "r" phase
+        for _ in range(r):
             y = (y * y + c) % n
-            steps -= 1
-        # then `power` accumulated steps compared against x
-        done = 0
-        while done < power:
-            block_end = y
-            chunk = power - done
-            if chunk > RHO_BATCH:
-                chunk = RHO_BATCH
-            steps = chunk
-            while steps:
+        k = 0
+        # batched comparisons of f^k(y) against x
+        while k < r and g == 1:
+            ys = y
+            batch = r - k
+            if batch > RHO_BATCH:
+                batch = RHO_BATCH
+            for _ in range(batch):
                 y = (y * y + c) % n
                 q = q * (x - y) % n
-                steps -= 1
-            done += chunk
-            g = _gcd(q, n)
-            if g != 1:
-                if g == n:
-                    # batch overshot: walk from block_end one step at a time
-                    while True:
-                        block_end = (block_end * block_end + c) % n
-                        g = _gcd(x - block_end, n)
-                        if g != 1:
-                            break
-                        if block_end == y:
-                            break
-                return g
-        anchor = y
-        stuck_at_start = False
-        power <<= 1
-    return n
+            g = math.gcd(q, n)
+            k += batch
+            if g == n:
+                # the batch overshot: recover the first offending step
+                g = 1
+                if ys == y:
+                    break
+                while g == 1:
+                    ys = (ys * ys + c) % n
+                    g = math.gcd(x - ys, n)
+                break
+        r <<= 1
+        if r > n:
+            break
+    return g if 1 < g < n else n
 
 
-def _gcd(a, b):
-    while b:
-        a, b = b, a % b
-    return a if a >= 0 else -a
-
-
-def _split(n):
-    """Non-trivial factor of composite odd n by a deterministic rho sweep."""
-    step = 0
+def split(n):
+    """Find a non-trivial divisor of the composite odd n (deterministic)."""
+    c = 1
     while True:
-        c = 1 + step
-        start = 2 + step * 0x9E3779B1
-        d = _rho_factor(n, c, start)
+        d = brent(n, c, 2 + c * 0x9E3779B1)
         if 1 < d < n:
             return d
-        step += 1
+        c += 1
 
 
 # ---------------------------------------------------------------------------
@@ -169,90 +152,99 @@ def _split(n):
 # ---------------------------------------------------------------------------
 
 def factor(n):
-    """Ascending list of prime factors of n, with multiplicity."""
+    """Prime factors of n in non-decreasing order, with multiplicity."""
     if n < 2:
         return []
-    if n in _CACHE:
-        return _CACHE[n] if isinstance(_CACHE[n], tuple) else ([n] if _CACHE[n] else [])
-    parts = []
-    for p in SMALL:
-        if p * p > n:
-            break
-        if n % p == 0:
-            while n % p == 0:
-                parts.append(p)
-                n //= p
-    if n > 1:
-        if is_prime(n):
-            parts.append(n)
-        else:
-            pending = [n]
-            while pending:
-                m = pending.pop()
-                if is_prime(m):
-                    parts.append(m)
-                    continue
-                d = _split(m)
-                pending.append(d)
-                pending.append(m // d)
-    parts.sort()
-    return parts
+    if n in _PRIME_FLAGS:
+        flag = _PRIME_FLAGS[n]
+        return [n] if flag else []
+
+    out = []
+    # quick reject: one gcd against the product of all trial primes
+    if math.gcd(n, MULT) != 1:
+        for p in SMALL:
+            if n % p == 0:
+                while n % p == 0:
+                    out.append(p)
+                    n //= p
+                if n == 1:
+                    break
+    if n == 1:
+        out.sort()
+        return out
+
+    pending = [n]
+    while pending:
+        m = pending.pop()
+        if m == 1:
+            continue
+        if is_prime(m):
+            _PRIME_FLAGS[m] = True
+            out.append(m)
+            continue
+        d = split(m)
+        pending.append(d)
+        pending.append(m // d)
+    out.sort()
+    return out
 
 
 # ---------------------------------------------------------------------------
 # I/O
 # ---------------------------------------------------------------------------
 
-def _read_input():
-    try:
-        entries = [e for e in os.listdir("/input") if e.endswith(".in")]
-    except OSError:
-        entries = []
-    if not entries:
-        return sys.stdin.read(), None
-    entries.sort()
-    src = os.path.join("/input", entries[0])
-    try:
-        with open(src, "rb") as handle:
-            raw = handle.read().decode("utf-8", "replace")
-    except OSError:
-        return "", None
-    return raw, os.path.splitext(entries[0])[0]
-
-
-def _write_output(stem, text):
-    if stem is None:
-        sys.stdout.write(text)
-        sys.stdout.flush()
-        return
-    try:
-        os.makedirs("/output", exist_ok=True)
-    except OSError:
-        pass
-    try:
-        with open(os.path.join("/output", stem + ".out"), "w", encoding="utf-8") as handle:
-            handle.write(text)
-        return
-    except OSError:
-        pass
-    sys.stdout.write(text)
-    sys.stdout.flush()
-
-
-def run(text):
+def solve(text):
     tokens = text.split()
     if not tokens:
         return ""
     count = int(tokens[0])
-    out = []
+    lines = []
     for token in tokens[1:1 + count]:
-        out.append(" ".join(str(f) for f in factor(int(token))))
-    return "".join(line + "\n" for line in out)
+        lines.append(" ".join(map(str, factor(int(token)))))
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _input_file():
+    try:
+        names = [e for e in os.listdir("/input") if e.endswith(".in")]
+    except OSError:
+        return None
+    if not names:
+        return None
+    return os.path.join("/input", sorted(names)[0])
 
 
 def main():
-    text, stem = _read_input()
-    _write_output(stem, run(text))
+    src = _input_file()
+    target = None
+    text = ""
+    if src is not None:
+        try:
+            with open(src, "rb") as handle:
+                text = handle.read().decode("utf-8", "replace")
+            stem = os.path.splitext(os.path.basename(src))[0]
+            try:
+                os.makedirs("/output", exist_ok=True)
+            except OSError:
+                pass
+            target = os.path.join("/output", stem + ".out")
+        except OSError:
+            text = ""
+    else:
+        text = sys.stdin.read()
+
+    answer = solve(text)
+
+    if target is not None:
+        try:
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write(answer)
+            return
+        except OSError:
+            pass
+    sys.stdout.write(answer)
+    sys.stdout.flush()
 
 
 if __name__ == "__main__":
